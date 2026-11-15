@@ -10,9 +10,10 @@ the official signer of `kube-controller-manager` performs the signature.
 
 ## Scope
 
-In scope: watch CSRs, validate strictly, approve kubelet client CSRs for
-existing nodes via the `approval` subresource. Out of scope (v1): signing
-ourselves, `kubelet-serving` CSRs (manual approval), any custom API/UI.
+In scope: watch CSRs, validate strictly, approve kubelet client
+(`kubernetes.io/kube-apiserver-client-kubelet`) and kubelet serving
+(`kubernetes.io/kubelet-serving`) CSRs for existing nodes via the `approval`
+subresource. Out of scope (v1): signing ourselves, any custom API/UI.
 
 ## Crate layout
 
@@ -90,13 +91,18 @@ certificate for an existing node. Approving a CSR authorizes the API server to
 issue a certificate, so the request content is validated strictly.
 
 ### Detailed rules
-- **signerName**: only `--signer-name` (default
-  `kubernetes.io/kube-apiserver-client-kubelet`); never
-  `kubernetes.io/kube-apiserver-client` (admin cert), never `kubelet-serving`.
+- **signerName**: only the configured `--signer-name` values (default:
+  `kubernetes.io/kube-apiserver-client-kubelet` and
+  `kubernetes.io/kubelet-serving`, repeatable/comma-separated). Only these two
+  kubelet signers have validation rules, so anything else — e.g.
+  `kubernetes.io/kube-apiserver-client` (admin cert) — is ignored.
 - **Subject**: `CN=system:node:<nodeName>` **and** `O=system:nodes`, exactly.
   `<nodeName>` must match an existing Node object.
-- **Usages**: exactly `{digital signature, key encipherment, client auth}`.
-- **EKU**: if present in the PKCS#10, must be exactly `clientAuth`.
+- **Usages**: exactly the signer's set — `{digital signature, key
+  encipherment, client auth}` for the client signer, `{digital signature, key
+  encipherment, server auth}` for the serving signer.
+- **EKU**: if present in the PKCS#10, must be exactly `clientAuth` for the
+  client signer, exactly `serverAuth` for the serving signer.
 - **SANs**: if present, must match the node's addresses exactly (a rogue SAN
   would let an attacker present the certificate from their own server).
 - **Public key**: RSA >= 2048 bits, ECDSA P-256/P-384, or Ed25519.
@@ -123,14 +129,17 @@ issue a certificate, so the request content is validated strictly.
 
 Summary:
 
-- **Whitelist signerName** (`kubernetes.io/kube-apiserver-client-kubelet` by
-  default; never `kubernetes.io/kube-apiserver-client`, never
-  `kubelet-serving` in auto mode).
+- **Whitelist signerName**: the two kubelet signers by default
+  (`kube-apiserver-client-kubelet`, `kubelet-serving`); never
+  `kubernetes.io/kube-apiserver-client` or any unknown signer.
 - **Exact subject**: `CN=system:node:<nodeName>`, `O=system:nodes`.
-- **Exact usages**: `digital signature`, `key encipherment`, `client auth`.
-  Any extra usage → reject.
-- **SANs**: none allowed for a kubelet client cert; if present they must match
-  the node addresses exactly, otherwise reject.
+- **Exact usages, per signer**: `digital signature`, `key encipherment` plus
+  `client auth` (client signer) or `server auth` (serving signer).
+  Any deviation → reject.
+- **EKU, per signer**: exactly `clientAuth` or exactly `serverAuth`.
+- **SANs**: if present, must match the node addresses exactly (the kubelet
+  serving cert legitimately carries the node IPs/hostname as SANs),
+  otherwise reject.
 - **Key**: RSA >= 2048 bits, ECDSA P-256/P-384, or Ed25519.
 - **Node must exist**, must not be terminating, and (if `NODE_LABEL` is set)
   must carry the label.

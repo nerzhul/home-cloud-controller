@@ -2,7 +2,8 @@
 
 use clap::Parser;
 
-/// Controller that automatically approves kubelet client CSRs for existing nodes.
+/// Controller that automatically approves kubelet client and serving CSRs for
+/// existing nodes.
 #[derive(Debug, Parser)]
 #[command(name = "home-cloud-controller-manager", version, about)]
 pub struct Config {
@@ -14,13 +15,15 @@ pub struct Config {
     #[arg(long, env = "KUBE_CONTEXT")]
     pub context: Option<String>,
 
-    /// Only approve CSRs carrying this signerName.
+    /// Only approve CSRs carrying one of these signerNames. Repeat the flag or
+    /// use a comma-separated list; unknown signerNames are never approved.
     #[arg(
-        long,
+        long = "signer-name",
         env = "SIGNER_NAME",
-        default_value = "kubernetes.io/kube-apiserver-client-kubelet"
+        value_delimiter = ',',
+        default_value = "kubernetes.io/kube-apiserver-client-kubelet,kubernetes.io/kubelet-serving"
     )]
-    pub signer_name: String,
+    pub signer_names: Vec<String>,
 
     /// If set, only approve CSRs for nodes carrying this `key=value` label.
     #[arg(long, env = "NODE_LABEL")]
@@ -47,6 +50,31 @@ pub struct Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_signers_cover_both_kubelet_signers() {
+        let config = Config::try_parse_from(["home-cloud-controller-manager"]).unwrap();
+        assert_eq!(
+            config.signer_names,
+            vec![
+                "kubernetes.io/kube-apiserver-client-kubelet",
+                "kubernetes.io/kubelet-serving"
+            ]
+        );
+    }
+
+    #[test]
+    fn signer_name_flag_is_repeatable_and_comma_separated() {
+        let config = Config::try_parse_from([
+            "home-cloud-controller-manager",
+            "--signer-name",
+            "a",
+            "--signer-name",
+            "b,c",
+        ])
+        .unwrap();
+        assert_eq!(config.signer_names, vec!["a", "b", "c"]);
+    }
 
     #[test]
     fn rejection_events_are_opt_in() {

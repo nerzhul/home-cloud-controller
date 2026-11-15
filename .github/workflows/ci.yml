@@ -10,9 +10,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
+      # No third-party toolchain action (e.g. dtolnay/rust-toolchain): on
+      # Forgejo Actions, `uses: owner/repo@ref` resolves against the local
+      # Forgejo instance, where that repo does not exist ("Not found" on
+      # ls-remote). rustup is preinstalled on ubuntu runners; install it only
+      # if missing so the step also works on minimal images.
+      - name: Install Rust stable toolchain
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install stable --profile minimal --component rustfmt clippy
+          rustup default stable
       - run: cargo install cargo-audit --locked
       - run: cargo fmt --all -- --check
       - run: cargo build --all-targets

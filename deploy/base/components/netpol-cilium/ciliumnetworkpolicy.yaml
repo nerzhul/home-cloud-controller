@@ -34,12 +34,17 @@ spec:
               protocol: TCP
             - port: "6443"
               protocol: TCP
-    # DNS: kube-dns pods live in kube-system; the special namespace label key
-    # restricts the endpoint selector to that namespace.
+    # DNS: CoreDNS pods live in kube-system. `kubernetes.io/metadata.name` is
+    # the reserved namespace label (set on every namespace since 1.21); the
+    # app label matches both kubeadm/k3s (`kube-dns`) and the CoreDNS Helm
+    # chart (`coredns`).
     - toEndpoints:
         - matchLabels:
-            k8s:io.kubernetes.pod.namespace: kube-system
-            k8s-app: coredns
+            k8s:kubernetes.io/metadata.name: kube-system
+          matchExpressions:
+            - key: k8s-app
+              operator: In
+              values: ["kube-dns", "coredns"]
       toPorts:
         - ports:
             - port: "53"

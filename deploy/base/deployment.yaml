@@ -36,8 +36,12 @@ spec:
           image: ghcr.io/nerzhul/home-cloud-controller:latest
           imagePullPolicy: IfNotPresent
           args:
+            # Both kubelet signers: client certs (apiserver access) and
+            # serving certs (kubelet HTTPS endpoint, rotated by the kubelet).
             - --signer-name
             - kubernetes.io/kube-apiserver-client-kubelet
+            - --signer-name
+            - kubernetes.io/kubelet-serving
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

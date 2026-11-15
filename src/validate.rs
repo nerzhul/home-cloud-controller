@@ -18,37 +18,72 @@ use crate::security;
 const OID_CN: &str = "2.5.4.3";
 const OID_O: &str = "2.5.4.10";
 
+/// The only signerNames this controller knows how to validate: the kubelet
+/// client and kubelet serving signers. Anything else is ignored.
+pub const KUBELET_CLIENT_SIGNER: &str = "kubernetes.io/kube-apiserver-client-kubelet";
+pub const KUBELET_SERVING_SIGNER: &str = "kubernetes.io/kubelet-serving";
+
 /// The exact usages a kubelet client CSR is allowed to carry (k8s string form).
 pub const KUBELET_CLIENT_USAGES: [&str; 3] =
     ["client auth", "digital signature", "key encipherment"];
+
+/// The exact usages a kubelet serving CSR is allowed to carry (k8s string form).
+pub const KUBELET_SERVING_USAGES: [&str; 3] =
+    ["server auth", "digital signature", "key encipherment"];
 
 /// Node annotation that blocks auto-approval for that node.
 pub const BLOCK_ANNOTATION: &str = "home-cloud.io/csr-approval";
 
 #[derive(Debug, Clone)]
 pub struct Policy {
-    pub signer_name: String,
+    pub signer_names: Vec<String>,
     pub node_label: Option<(String, String)>,
     pub max_request_bytes: usize,
-    pub allowed_usages: BTreeSet<String>,
+}
+
+/// Per-signer expectations: the exact usage set and which single EKU is allowed.
+#[derive(Debug, Clone)]
+pub struct SignerRules {
+    pub usages: BTreeSet<String>,
+    pub server_auth_eku: bool,
 }
 
 impl Policy {
     pub fn from_config(config: &crate::config::Config) -> Self {
-        let allowed_usages = KUBELET_CLIENT_USAGES
-            .iter()
-            .map(|u| u.to_string())
-            .collect();
         let node_label = config
             .node_label
             .as_deref()
             .and_then(|s| s.split_once('='))
             .map(|(k, v)| (k.to_string(), v.to_string()));
         Self {
-            signer_name: config.signer_name.clone(),
+            signer_names: config.signer_names.clone(),
             node_label,
             max_request_bytes: config.max_csr_request_bytes,
-            allowed_usages,
+        }
+    }
+
+    /// Rules for `signer_name` if it is both configured (`--signer-name`) and
+    /// known. The two known kubelet signers are the only ones ever approved.
+    pub fn rules_for_configured(&self, signer_name: &str) -> Option<SignerRules> {
+        if !self.signer_names.iter().any(|s| s == signer_name) {
+            return None;
+        }
+        match signer_name {
+            KUBELET_CLIENT_SIGNER => Some(SignerRules {
+                usages: KUBELET_CLIENT_USAGES
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect(),
+                server_auth_eku: false,
+            }),
+            KUBELET_SERVING_SIGNER => Some(SignerRules {
+                usages: KUBELET_SERVING_USAGES
+                    .iter()
+                    .map(|u| u.to_string())
+                    .collect(),
+                server_auth_eku: true,
+            }),
+            _ => None,
         }
     }
 }
@@ -94,15 +129,28 @@ pub struct Eku {
 }
 
 impl Eku {
-    /// True if the EKU allows anything beyond clientAuth.
-    pub fn broader_than_client_auth(&self) -> bool {
-        self.any
-            || self.server_auth
-            || self.code_signing
-            || self.email_protection
-            || self.time_stamping
-            || self.ocsp_signing
-            || !self.other.is_empty()
+    /// True if the EKU set is exactly `clientAuth` — nothing broader.
+    pub fn allows_only_client_auth(&self) -> bool {
+        self.client_auth
+            && !self.any
+            && !self.server_auth
+            && !self.code_signing
+            && !self.email_protection
+            && !self.time_stamping
+            && !self.ocsp_signing
+            && self.other.is_empty()
+    }
+
+    /// True if the EKU set is exactly `serverAuth` — nothing broader.
+    pub fn allows_only_server_auth(&self) -> bool {
+        self.server_auth
+            && !self.any
+            && !self.client_auth
+            && !self.code_signing
+            && !self.email_protection
+            && !self.time_stamping
+            && !self.ocsp_signing
+            && self.other.is_empty()
     }
 }
 
@@ -216,12 +264,12 @@ pub fn decide(
     parsed: &ParsedRequest,
     node: Option<&Node>,
 ) -> Decision {
-    if csr.spec.signer_name != policy.signer_name {
+    let Some(rules) = policy.rules_for_configured(&csr.spec.signer_name) else {
         return Decision::Ignore(format!(
             "signerName {:?} is not handled by this controller",
             csr.spec.signer_name
         ));
-    }
+    };
     if csr.spec.request.0.len() > policy.max_request_bytes {
         return Decision::Reject(format!(
             "request too large: {} bytes (max {})",
@@ -242,7 +290,7 @@ pub fn decide(
         .unwrap_or_default()
         .into_iter()
         .collect();
-    if usages != policy.allowed_usages {
+    if usages != rules.usages {
         return Decision::Reject(format!("unexpected usages: {usages:?}"));
     }
     if let Err(reason) = security::check_key(
@@ -252,10 +300,20 @@ pub fn decide(
     ) {
         return Decision::Reject(reason);
     }
-    if let Some(eku) = &parsed.eku
-        && (eku.broader_than_client_auth() || !eku.client_auth)
-    {
-        return Decision::Reject("extended key usage must be exactly clientAuth".to_string());
+    if let Some(eku) = &parsed.eku {
+        let expected = if rules.server_auth_eku {
+            "serverAuth"
+        } else {
+            "clientAuth"
+        };
+        let ok = if rules.server_auth_eku {
+            eku.allows_only_server_auth()
+        } else {
+            eku.allows_only_client_auth()
+        };
+        if !ok {
+            return Decision::Reject(format!("extended key usage must be exactly {expected}"));
+        }
     }
 
     let Some(node) = node else {
@@ -328,6 +386,7 @@ mod tests {
     use std::net::IpAddr;
 
     const SIGNER: &str = "kubernetes.io/kube-apiserver-client-kubelet";
+    const SERVING_SIGNER: &str = "kubernetes.io/kubelet-serving";
 
     fn make_csr_der(
         cn: &str,
@@ -372,6 +431,10 @@ mod tests {
 
     fn kubelet_usages() -> Vec<&'static str> {
         vec!["digital signature", "key encipherment", "client auth"]
+    }
+
+    fn kubelet_serving_usages() -> Vec<&'static str> {
+        vec!["digital signature", "key encipherment", "server auth"]
     }
 
     fn make_node(
@@ -421,13 +484,9 @@ mod tests {
 
     fn policy() -> Policy {
         Policy {
-            signer_name: SIGNER.to_string(),
+            signer_names: vec![SIGNER.to_string(), SERVING_SIGNER.to_string()],
             node_label: None,
             max_request_bytes: 65536,
-            allowed_usages: KUBELET_CLIENT_USAGES
-                .iter()
-                .map(|u| u.to_string())
-                .collect(),
         }
     }
 
@@ -463,7 +522,7 @@ mod tests {
             parsed
                 .eku
                 .as_ref()
-                .is_some_and(|e| e.client_auth && !e.broader_than_client_auth())
+                .is_some_and(|e| e.allows_only_client_auth())
         );
     }
 
@@ -690,6 +749,93 @@ mod tests {
         assert!(matches!(
             decide_on(&csr, &policy(), Some(&node)),
             Decision::Reject(_)
+        ));
+    }
+
+    fn serving_der(sans: Vec<SanType>, eku: Vec<ExtendedKeyUsagePurpose>) -> Vec<u8> {
+        make_csr_der(
+            "system:node:worker-1",
+            Some("system:nodes"),
+            sans,
+            &PKCS_RSA_SHA256,
+            eku,
+        )
+    }
+
+    #[test]
+    fn legit_kubelet_serving_csr_is_approved_for_existing_node() {
+        let der = serving_der(
+            vec![SanType::IpAddress(IpAddr::from([10, 0, 0, 1]))],
+            vec![ExtendedKeyUsagePurpose::ServerAuth],
+        );
+        let csr = csr_object(der, SERVING_SIGNER, &kubelet_serving_usages());
+        let node = make_node(
+            "worker-1",
+            vec![],
+            vec![],
+            vec![("InternalIP", "10.0.0.1")],
+            false,
+        );
+        assert_eq!(
+            decide_on(&csr, &policy(), Some(&node)),
+            Decision::Approve {
+                node: "worker-1".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn kubelet_serving_csr_with_client_usages_is_rejected() {
+        let der = serving_der(vec![], vec![ExtendedKeyUsagePurpose::ServerAuth]);
+        let csr = csr_object(der, SERVING_SIGNER, &kubelet_usages());
+        let node = make_node("worker-1", vec![], vec![], vec![], false);
+        assert!(matches!(
+            decide_on(&csr, &policy(), Some(&node)),
+            Decision::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn kubelet_serving_csr_with_client_auth_eku_is_rejected() {
+        let der = serving_der(vec![], vec![ExtendedKeyUsagePurpose::ClientAuth]);
+        let csr = csr_object(der, SERVING_SIGNER, &kubelet_serving_usages());
+        let node = make_node("worker-1", vec![], vec![], vec![], false);
+        assert!(matches!(
+            decide_on(&csr, &policy(), Some(&node)),
+            Decision::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn kubelet_serving_csr_with_rogue_san_is_rejected() {
+        let der = serving_der(
+            vec![SanType::DnsName("evil.example.com".try_into().unwrap())],
+            vec![ExtendedKeyUsagePurpose::ServerAuth],
+        );
+        let csr = csr_object(der, SERVING_SIGNER, &kubelet_serving_usages());
+        let node = make_node(
+            "worker-1",
+            vec![],
+            vec![],
+            vec![("InternalIP", "10.0.0.1")],
+            false,
+        );
+        assert!(matches!(
+            decide_on(&csr, &policy(), Some(&node)),
+            Decision::Reject(_)
+        ));
+    }
+
+    #[test]
+    fn serving_signer_is_ignored_when_not_configured() {
+        let mut p = policy();
+        p.signer_names = vec![SIGNER.to_string()];
+        let der = serving_der(vec![], vec![ExtendedKeyUsagePurpose::ServerAuth]);
+        let csr = csr_object(der, SERVING_SIGNER, &kubelet_serving_usages());
+        let node = make_node("worker-1", vec![], vec![], vec![], false);
+        assert!(matches!(
+            decide_on(&csr, &p, Some(&node)),
+            Decision::Ignore(_)
         ));
     }
 

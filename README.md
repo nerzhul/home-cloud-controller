@@ -88,13 +88,17 @@ is the `host`/`remote-node` entities).
 
 - Watches all `CertificateSigningRequest` objects; CSRs that already carry an
   `Approved`/`Denied` condition are never touched again.
-- For pending CSRs whose `signerName` matches `--signer-name`, decodes the
+- For pending CSRs whose `signerName` matches one of the `--signer-name`
+  values (kubelet client `kubernetes.io/kube-apiserver-client-kubelet` and
+  kubelet serving `kubernetes.io/kubelet-serving` by default), decodes the
   PKCS#10 in `spec.request` and validates: subject `CN=system:node:<node>` +
-  `O=system:nodes`, exact usage set (`digital signature`, `key encipherment`,
-  `client auth`), key strength (RSA >= 2048 bits, ECDSA P-256/P-384, Ed25519),
-  EKU limited to `clientAuth`, SANs matching the node addresses, and the node
-  itself (exists, not terminating, not blocked by annotation, carries the
-  required label when `--node-label` is set).
+  `O=system:nodes`, the exact usage set for that signer (`digital signature`,
+  `key encipherment` + `client auth` for the client signer, + `server auth`
+  for the serving signer), key strength (RSA >= 2048 bits, ECDSA P-256/P-384,
+  Ed25519), EKU limited to exactly `clientAuth`/`serverAuth` per signer, SANs
+  matching the node addresses, and the node itself (exists, not terminating,
+  not blocked by annotation, carries the required label when `--node-label`
+  is set).
 - Approves valid CSRs through the `certificatesigningrequests/approval`
   subresource (merge patch, retry on 409 conflict). Signing is left to the
   cluster's official signer.
@@ -113,7 +117,7 @@ All options are CLI flags with an environment-variable equivalent.
 |---|---|---|---|
 | `--kubeconfig <path>` | `KUBECONFIG` | in-cluster | Path to a kubeconfig file |
 | `--context <name>` | `KUBE_CONTEXT` | current context | Kubeconfig context to use |
-| `--signer-name <name>` | `SIGNER_NAME` | `kubernetes.io/kube-apiserver-client-kubelet` | Only approve CSRs with this signerName |
+| `--signer-name <name>` | `SIGNER_NAME` | `kubernetes.io/kube-apiserver-client-kubelet,kubernetes.io/kubelet-serving` | Only approve CSRs with one of these signerNames (repeatable or comma-separated; unknown signerNames are never approved) |
 | `--node-label <key=value>` | `NODE_LABEL` | (all nodes) | If set, only approve CSRs for nodes carrying this label |
 | `--max-approvals-per-minute <n>` | `MAX_APPROVALS_PER_MINUTE` | `10` | Global approval rate limit |
 | `--max-csr-request-bytes <n>` | `MAX_CSR_REQUEST_BYTES` | `65536` | Max accepted size of the decoded `spec.request` |
@@ -140,7 +144,10 @@ E2E (creates and destroys a throwaway kind cluster; kubeconfig under `.e2e/`):
 
 `.github/workflows/ci.yml` runs on every push/PR: `cargo fmt --check`,
 `cargo build --all-targets`, `cargo clippy -D warnings`, `cargo test`,
-`cargo audit`.
+`cargo audit`. The Rust toolchain is installed with `rustup` in a plain `run`
+step instead of a third-party action (`dtolnay/rust-toolchain`): on Forgejo
+Actions, `uses: owner/repo@ref` resolves against the local Forgejo instance,
+where that action repo does not exist.
 
 ## Repository rules
 

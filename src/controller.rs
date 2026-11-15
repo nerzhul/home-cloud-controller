@@ -128,8 +128,8 @@ async fn handle_csr(
         return Ok(());
     }
 
-    // Foreign signerNames are not ours to judge: ignore quietly.
-    if csr.spec.signer_name != policy.signer_name {
+    // Foreign or unconfigured signerNames are not ours to judge: ignore quietly.
+    if policy.rules_for_configured(&csr.spec.signer_name).is_none() {
         crate::audit::log_decision(
             csr,
             "Ignore",

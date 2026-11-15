@@ -23,7 +23,7 @@ async fn main() {
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
-        signer_name = %config.signer_name,
+        signer_names = ?config.signer_names,
         "starting home-cloud-controller-manager"
     );
 

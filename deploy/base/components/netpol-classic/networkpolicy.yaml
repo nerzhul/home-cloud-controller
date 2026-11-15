@@ -37,8 +37,12 @@ spec:
             matchLabels:
               kubernetes.io/metadata.name: kube-system
           podSelector:
-            matchLabels:
-              k8s-app: coredns
+            # kubeadm/k3s label CoreDNS pods `k8s-app=kube-dns`; the CoreDNS
+            # Helm chart uses `coredns`.
+            matchExpressions:
+              - key: k8s-app
+                operator: In
+                values: ["kube-dns", "coredns"]
       ports:
         - protocol: UDP
           port: 53
